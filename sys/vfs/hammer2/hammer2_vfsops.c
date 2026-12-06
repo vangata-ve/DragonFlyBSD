@@ -718,6 +718,7 @@ hammer2_pfsfree(hammer2_pfs_t *pmp)
 	if (chains_still_present) {
 		kprintf("hammer2: cannot free pmp %p, still in use\n", pmp);
 	} else {
+		hammer2_xop_helper_cleanup(pmp);
 		kmalloc_destroy_obj(&pmp->minode);
 		kfree(pmp, M_HAMMER2);
 	}
