@@ -66,37 +66,22 @@ static inline void
 process_all_work(struct workqueue_worker *worker)
 {
 	struct work_struct *work;
-	bool didcan;
 
 	while (STAILQ_FIRST(&worker->ws_list_head)) {
 		work = STAILQ_FIRST(&worker->ws_list_head);
 		STAILQ_REMOVE_HEAD(&worker->ws_list_head, ws_entries);
 		work->on_queue = false;
 
-		/* A work shouldn't be executed concurrently on a single cpu */
-		if (work->running)
-			continue;
-
-		/* Do not run canceled works */
-		if (work->canceled) {
-			/* XXX: should we allow canceled works to be reenabled ? */
-			work->canceled = false;
-			continue;
-		}
-
-		work->running = true;
+		/* work->func() may free the item: only the worker is used */
+		worker->ws_current = work;
 		lockmgr(&worker->worker_lock, LK_RELEASE);
 		work->func(work);
 		lwkt_yield();
 		lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
-		if (work->on_queue == false)
-			work->worker = NULL;
-		didcan = work->canceled;
-		cpu_sfence();
-		work->running = false;
-		if (didcan == true)
-			wakeup(work);
+		worker->ws_current = NULL;
+		wakeup(&worker->ws_current);
 	}
+	wakeup(&worker->ws_current);
 }
 
 static void
@@ -112,62 +97,223 @@ wq_worker_thread(void *arg)
 	lockmgr(&worker->worker_lock, LK_RELEASE);
 }
 
+static struct workqueue_worker *_workqueue_worker(struct workqueue_struct *wq);
+
 /*
- * Return false if work was already on a queue
- * Return true and queue it if this was not the case
+ * Return true if this call queued the work; false if it did not (already
+ * queued, a cancel in progress, a drain refused it, or the reselect below
+ * gave up after the hint was cleared twice).
  */
-int
-queue_work(struct workqueue_struct *wq, struct work_struct *work)
+static bool
+_queue_work_worker(struct workqueue_struct *wq, struct workqueue_worker *worker,
+    struct work_struct *work, bool force)
 {
-	struct workqueue_worker *worker;
-	int ret = false;
+	struct workqueue_worker *owner, *target;
+	bool moved = false, switched = false;
+	bool ret = false;
 
-	/* XXX: should we block instead ? */
-	if (wq->is_draining)
-		return false;
+	for (;;) {
+		lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
+		owner = work->worker;
 
-	if (wq->num_workers > 1)
-		worker = &(*wq->workers)[mycpuid];
-	else
-		worker = &(*wq->workers)[0];
+		/*
+		 * Another worker owns the hint: a concurrent queue_work()
+		 * moved it after we picked our worker.  Follow it.  A hint
+		 * can be moved at most once per caller, so this loop cannot
+		 * spin on its own state; it never sleeps and holds only one
+		 * worker lock.
+		 */
+		if (owner != NULL && owner != worker) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			worker = owner;
+			continue;
+		}
 
-	lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
-	work->canceled = false;
-	if (work->on_queue == false || work->running == false) {
-		if (work->on_queue == false) {
+		/*
+		 * The hint was cleared after queue_work() picked our worker
+		 * (a cancel or INIT_WORK()): never claim a worker of another
+		 * workqueue for this call.  Select one of ours, once.
+		 */
+		if (!force && owner == NULL && worker->wq != wq) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			if (switched)
+				return (false);
+			switched = true;
+			worker = _workqueue_worker(wq);
+			continue;
+		}
+
+		/*
+		 * An idle item whose hint names another workqueue: move the
+		 * hint to this workqueue, once per call.  An item that is
+		 * queued or running is never moved.
+		 */
+		if (!force && !moved && owner != NULL &&
+		    worker->wq != wq && !work->on_queue &&
+		    worker->ws_current != work) {
+			if (work->canceling != 0 || wq->nr_drainers != 0) {
+				lockmgr(&worker->worker_lock, LK_RELEASE);
+				return (false);
+			}
+			target = _workqueue_worker(wq);
+			work->worker = target;
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			worker = target;
+			moved = true;
+			continue;
+		}
+
+		/*
+		 * Insert, in the same critical section as the check.  Refuse
+		 * while a cancel is in progress, while the caller's workqueue
+		 * drains and, when the item is still running on another
+		 * workqueue, while that one drains too, so nothing is ever
+		 * inserted on a draining queue.
+		 */
+		if (!force &&
+		    (work->canceling != 0 || wq->nr_drainers != 0 ||
+		    (worker->wq != wq && worker->wq->nr_drainers != 0))) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			return (false);
+		}
+		/*
+		 * Two callers can hold the locks of two different workers and
+		 * both see a NULL hint; the compare-and-set serialises them
+		 * across worker locks.
+		 */
+		if (owner == NULL &&
+		    atomic_cmpset_ptr(&work->worker, NULL, worker) == 0) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			continue;
+		}
+		if (!work->on_queue) {
 			STAILQ_INSERT_TAIL(&worker->ws_list_head, work,
 					   ws_entries);
 			work->on_queue = true;
 			work->worker = worker;
 			wakeup_one(worker);
+			ret = true;
 		}
-		ret = true;
+		lockmgr(&worker->worker_lock, LK_RELEASE);
+		return (ret);
 	}
-	lockmgr(&worker->worker_lock, LK_RELEASE);
-
-	return ret;
 }
 
-static inline void
+static struct workqueue_worker *
+_workqueue_worker(struct workqueue_struct *wq)
+{
+	struct workqueue_worker *worker;
+
+	if (wq->num_workers <= 1)
+		return (&(*wq->workers)[0]);
+
+	worker = &(*wq->workers)[mycpuid];
+
+	/*
+	 * Do not append to the list of the worker that is calling us: it does
+	 * not look at that list again until its current item returns, so an
+	 * item that queues more work and then waits for it would only be
+	 * released by its own timeout.
+	 */
+	if (worker->worker_thread == curthread)
+		worker = &(*wq->workers)[(mycpuid + 1) % wq->num_workers];
+
+	return (worker);
+}
+
+bool
+queue_work(struct workqueue_struct *wq, struct work_struct *work)
+{
+	struct workqueue_worker *worker;
+
+	/*
+	 * Keep an item on the worker that already owns it.  The hint is only
+	 * a preference: _queue_work_worker() moves an idle item to wq.
+	 *
+	 * The item is queued on a worker of wq unless it is still executing
+	 * on a worker of another workqueue; it then stays there, and
+	 * flush_workqueue() and drain_workqueue() of wq do not wait for it.
+	 * Two callers that queue the same idle item on two workqueues at
+	 * once can also each move the hint, so the call that returns true
+	 * may have queued the item on the other caller's workqueue (not
+	 * observed in the tests).
+	 *
+	 * The return value says whether this call queued the item: false
+	 * means it was already queued, a cancel is in progress, or a drain
+	 * refused it.  Linux also returns false during a cancel (it keeps
+	 * the pending bit set); only for a drain does it return true, since
+	 * it sets the bit before __queue_work() refuses.  A false must not
+	 * be read as "the item is pending".  One rare false is none of
+	 * these: a cancel or INIT_WORK() that clears the hint twice, with
+	 * another queuer setting it in between, makes the second reselect
+	 * give up with nothing queued; unless a cancel is still in
+	 * progress, a delayed work then drops its arm without recording it
+	 * as suppressed.
+	 */
+	worker = work->worker;
+	if (worker == NULL)
+		worker = _workqueue_worker(wq);
+	return (_queue_work_worker(wq, worker, work, false));
+}
+
+/*
+ * The logical state of a delayed work lives under dw_lock; the callout is
+ * only a wake-up and is lock-aided on dw_lock, so softclock holds it around
+ * the callback and every callout_* call is made with it held.  Lock order:
+ * dw_lock before a worker lock (the callback queues the work under
+ * dw_lock), never the other way round.
+ */
+static void
 _delayed_work_fn(void *arg)
 {
 	struct delayed_work *dw = arg;
 
-	queue_work(system_wq, &dw->work);
+	/* dw_lock is held by softclock around this call (callout_init_lk) */
+	if (!dw->pending) {
+		/* A stale invocation: a cancel or a flush took the arm */
+	} else if ((int)((u_int)ticks - (u_int)dw->expires) >= 0) {
+		dw->pending = false;
+		/*
+		 * Only a cancel may make the arm disappear: a drain refusal
+		 * must not turn a later cancel into a false positive.
+		 */
+		if (!queue_work(dw->wq, &dw->work) && dw->work.canceling != 0)
+			dw->suppressed = true;
+	} else {
+		/* Fired before the logical deadline (deferred reset): re-arm */
+		callout_reset(&dw->timer,
+		    (int)((u_int)dw->expires - (u_int)ticks), _delayed_work_fn,
+		    dw);
+	}
 }
 
-int
+/* Return true if the work was queued by this call */
+bool
 queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *work,
     unsigned long delay)
 {
-	int pending = work->work.on_queue; // XXX: running too ?
-	if (delay != 0) {
-		callout_reset(&work->timer, delay, _delayed_work_fn, work);
-	} else {
-		_delayed_work_fn((void *)work);
-	}
+	bool queued = false;
 
-	return (!pending);
+	if (delay > INT_MAX)
+		delay = INT_MAX;
+	lockmgr(&work->dw_lock, LK_EXCLUSIVE);
+	if (!work->pending && !work->work.on_queue &&
+	    work->work.canceling == 0) {
+		if (delay == 0) {
+			queued = queue_work(wq, &work->work);
+		} else {
+			work->wq = wq;
+			work->expires = (int)((u_int)ticks + (u_int)delay);
+			work->pending = true;
+			work->suppressed = false;
+			callout_reset(&work->timer, (int)delay,
+			    _delayed_work_fn, work);
+			queued = true;
+		}
+	}
+	lockmgr(&work->dw_lock, LK_RELEASE);
+
+	return (queued);
 }
 
 static int
@@ -219,6 +365,7 @@ _create_workqueue_common(const char *name, int flags)
 
 		lockinit(&worker->worker_lock, "lwq", 0, 0);
 		STAILQ_INIT(&worker->ws_list_head);
+		worker->wq = wq;
 		if (wq->num_workers > 1) {
 			error = lwkt_create(wq_worker_thread, worker,
 				    &worker->worker_thread, NULL, TDF_NOSTART, i, "%s/%d", name, i);
@@ -244,7 +391,6 @@ void
 destroy_workqueue(struct workqueue_struct *wq)
 {
 	drain_workqueue(wq);
-//	wq->is_draining = true;
 #if 0	/* XXX TODO */
 	kill_all_threads;
 	kfree(wq->wq_threads);
@@ -255,11 +401,21 @@ destroy_workqueue(struct workqueue_struct *wq)
 SYSINIT(linux_workqueue_init, SI_SUB_DRIVERS, SI_ORDER_MIDDLE, init_workqueues, NULL);
 SYSUNINIT(linux_workqueue_destroy, SI_SUB_DRIVERS, SI_ORDER_MIDDLE, destroy_workqueues, NULL);
 
+/* Run the pending arm now, then wait for the work */
 bool
 flush_delayed_work(struct delayed_work *dwork)
 {
-	callout_drain(&dwork->timer);
-	return flush_work(&dwork->work);
+	lockmgr(&dwork->dw_lock, LK_EXCLUSIVE);
+	if (dwork->pending) {
+		dwork->pending = false;
+		callout_cancel(&dwork->timer);
+		if (!queue_work(dwork->wq, &dwork->work) &&
+		    dwork->work.canceling != 0)
+			dwork->suppressed = true;
+	}
+	lockmgr(&dwork->dw_lock, LK_RELEASE);
+
+	return (flush_work(&dwork->work));
 }
 
 /* Wait until the wq becomes empty */
@@ -268,21 +424,21 @@ drain_workqueue(struct workqueue_struct *wq)
 {
 	struct workqueue_worker *worker;
 
-	wq->is_draining = true;
+	/* queue_work() is refused while any drain is in progress */
+	atomic_add_int(&wq->nr_drainers, 1);
 
 	for (int i=0;i < wq->num_workers; i++) {
 		worker = &(*wq->workers)[i];
 
 		lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
-		while (!STAILQ_EMPTY(&worker->ws_list_head)) {
-		/* XXX: introduces latency */
-			tsleep(&drain_workqueue, 0, "wkdrain", 1);
-		}
+		while (!STAILQ_EMPTY(&worker->ws_list_head) ||
+		    worker->ws_current != NULL)
+			lksleep(&worker->ws_current, &worker->worker_lock, 0,
+			    "wkdrain", 1);
 		lockmgr(&worker->worker_lock, LK_RELEASE);
 	}
 
-	/* XXX: No more work will be queued. is that right ? */
-//	wq->is_draining = false;
+	atomic_subtract_int(&wq->nr_drainers, 1);
 }
 
 bool
@@ -295,46 +451,105 @@ work_pending(struct work_struct *work)
 unsigned int
 work_busy(struct work_struct *work)
 {
-	return (work->on_queue || work->running);
+	struct workqueue_worker *worker;
+	unsigned int busy;
+
+	for (;;) {
+		worker = work->worker;
+		if (worker == NULL)
+			return (work->on_queue);
+		lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
+		if (work->worker != worker) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			continue;
+		}
+		busy = (work->on_queue || worker->ws_current == work);
+		lockmgr(&worker->worker_lock, LK_RELEASE);
+		return (busy);
+	}
 }
 
 static inline void
 __flush_work_func(struct work_struct *work)
 {
-	wakeup_one(work);
 }
 
-/* XXX introduces latency ? */
 void
 flush_workqueue(struct workqueue_struct *wq)
 {
-	struct work_struct __flush_work;
+	struct workqueue_worker *worker;
+	struct work_struct *barrier;
+	int i;
 
-	INIT_WORK(&__flush_work, __flush_work_func);
+	barrier = kmalloc(sizeof(*barrier) * wq->num_workers, M_DRM,
+	    M_WAITOK | M_ZERO);
 
-	queue_work(wq, &__flush_work);
-	while (__flush_work.on_queue || __flush_work.running) {
-		tsleep(&__flush_work, 0, "flshwq", 0);
+	for (i = 0; i < wq->num_workers; i++) {
+		INIT_WORK(&barrier[i], __flush_work_func);
+		/* The barrier must be queued even while a drain is active */
+		_queue_work_worker(wq, &(*wq->workers)[i], &barrier[i], true);
 	}
+
+	for (i = 0; i < wq->num_workers; i++) {
+		worker = &(*wq->workers)[i];
+		lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
+		for (;;) {
+			if (!barrier[i].on_queue &&
+			    worker->ws_current != &barrier[i]) {
+				break;
+			}
+			lksleep(&worker->ws_current, &worker->worker_lock, 0,
+			    "flshwq", 1);
+		}
+		lockmgr(&worker->worker_lock, LK_RELEASE);
+	}
+
+	kfree(barrier);
 }
 
 /*
  * Wait until a work is done (has been executed)
  * Return true if this function had to wait, and false otherwise
+ *
+ * A work function that frees its item while another thread is in
+ * flush_work() is not supported: this loop re-reads the item after every
+ * wakeup, while Linux's __flush_work() does not touch the item after it has
+ * queued its barrier.  Keep a flushed item alive until flush_work() returns.
  */
 bool
 flush_work(struct work_struct *work)
 {
-	int ret = false;
+	struct workqueue_worker *worker;
+	bool ret = false;
 
-	/* XXX: probably unreliable */
-	while (work->on_queue || work->running) {
+	for (;;) {
+		worker = work->worker;
+		if (worker == NULL) {
+			if (!work->on_queue)
+				break;
+			/* a concurrent queue_work() is publishing ->worker */
+			ret = true;
+			tsleep(work, 0, "flshwrk", 1);
+			continue;
+		}
+		lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
+		if (work->worker != worker) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			ret = true;
+			continue;
+		}
+		if (!work->on_queue &&
+		    worker->ws_current != work) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			break;
+		}
 		ret = true;
-		/* XXX: use something more intelligent than tsleep() */
-		tsleep(&flush_work, 0, "flshwrk", 1);
+		lksleep(&worker->ws_current, &worker->worker_lock, 0,
+		    "flshwrk", 1);
+		lockmgr(&worker->worker_lock, LK_RELEASE);
 	}
 
-	return ret;
+	return (ret);
 }
 
 static inline bool
@@ -345,45 +560,46 @@ _cancel_work(struct work_struct *work, bool sync_wait)
 
 	ret = false;
 
+	/* The Linux CANCELING state: queue_work() is refused meanwhile */
+	atomic_add_rel_int(&work->canceling, 1);
+	cpu_ccfence();
+
 	for (;;) {
+		worker = work->worker;
+		if (worker == NULL) {
+			if (!work->on_queue)
+				break;
+			tsleep(work, 0, "wqcan", 1);
+			continue;
+		}
+		lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
+		/* The owner can be claimed by another worker after our read */
+		if (work->worker != worker) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			tsleep(work, 0, "wqcan", 1);
+			continue;
+		}
 		if (work->on_queue) {
-			worker = work->worker;
-			if (worker == NULL)
-				continue;
-			lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
-			if (worker != work->worker || work->on_queue == false) {
-				lockmgr(&worker->worker_lock, LK_RELEASE);
-				continue;
-			}
 			STAILQ_REMOVE(&worker->ws_list_head, work,
 				      work_struct, ws_entries);
 			work->on_queue = false;
 			ret = true;
-			lockmgr(&worker->worker_lock, LK_RELEASE);
 		}
-		if (work->running == false)
-			break;
-
-		worker = work->worker;
-		if (worker == NULL)
-			continue;
-		lockmgr(&worker->worker_lock, LK_EXCLUSIVE);
-		if (worker != work->worker || work->running == false) {
-			lockmgr(&worker->worker_lock, LK_RELEASE);
-			continue;
-		}
-		work->canceled = true;
-		ret = true;
-		if (sync_wait == false) {
+		if (worker->ws_current != work) {
+			work->worker = NULL;
 			lockmgr(&worker->worker_lock, LK_RELEASE);
 			break;
 		}
-		/* XXX this races */
-		lksleep(work, &worker->worker_lock, 0, "wqcan", 1);
+		if (!sync_wait) {
+			lockmgr(&worker->worker_lock, LK_RELEASE);
+			break;
+		}
+		lksleep(&worker->ws_current, &worker->worker_lock, 0,
+		    "wqcan", 1);
 		lockmgr(&worker->worker_lock, LK_RELEASE);
-		/* retest */
 	}
 
+	atomic_subtract_rel_int(&work->canceling, 1);
 	return ret;
 }
 
@@ -399,35 +615,69 @@ cancel_work_sync(struct work_struct *work)
 	return _cancel_work(work, true);
 }
 
-/* Return false if work wasn't pending
- * Return true if work was pending and canceled */
+/* Return true if the timer or the work was pending and was cancelled */
+static bool
+_cancel_delayed(struct delayed_work *dwork, bool sync_wait)
+{
+	struct work_struct *work = &dwork->work;
+	bool pending, ret;
+
+	atomic_add_rel_int(&work->canceling, 1);
+	lockmgr(&dwork->dw_lock, LK_EXCLUSIVE);
+	pending = dwork->pending;
+	dwork->pending = false;
+	/*
+	 * Synchronous with the lock held: CANCEL aborts a waiting callback
+	 * and overrides a deferred reset.
+	 */
+	callout_cancel(&dwork->timer);
+	lockmgr(&dwork->dw_lock, LK_RELEASE);
+	ret = pending;
+	if (_cancel_work(work, sync_wait))
+		ret = true;
+	/*
+	 * A queuer that passed the counter check before it was taken can have
+	 * armed the timer in the meantime, and a callback whose queue was
+	 * refused by the cancel must make it report a pending work.
+	 */
+	lockmgr(&dwork->dw_lock, LK_EXCLUSIVE);
+	if (dwork->pending) {
+		dwork->pending = false;
+		callout_cancel(&dwork->timer);
+		ret = true;
+	}
+	if (dwork->suppressed) {
+		dwork->suppressed = false;
+		ret = true;
+	}
+	lockmgr(&dwork->dw_lock, LK_RELEASE);
+	atomic_subtract_rel_int(&work->canceling, 1);
+
+	return (ret);
+}
+
 bool
 cancel_delayed_work(struct delayed_work *dwork)
 {
-	struct work_struct *work = &dwork->work;
-
-	work->canceled = true;
-	callout_cancel(&dwork->timer);
-
-	return _cancel_work(work, false);
+	return (_cancel_delayed(dwork, false));
 }
 
 bool
 cancel_delayed_work_sync(struct delayed_work *dwork)
 {
-	struct work_struct *work = &dwork->work;
-
-	work->canceled = true;
-	callout_cancel(&dwork->timer);
-
-	return _cancel_work(work, true);
+	return (_cancel_delayed(dwork, true));
 }
 
 bool
 delayed_work_pending(struct delayed_work *dw)
 {
-	/* XXX: possibly wrong if the timer hasn't yet fired */
-	return work_pending(&dw->work);
+	bool pending;
+
+	lockmgr(&dw->dw_lock, LK_EXCLUSIVE);
+	pending = dw->pending;
+	lockmgr(&dw->dw_lock, LK_RELEASE);
+
+	return (pending || work_pending(&dw->work));
 }
 
 void
@@ -438,4 +688,6 @@ destroy_work_on_stack(struct work_struct *work)
 void
 destroy_delayed_work_on_stack(struct delayed_work *work)
 {
+	callout_terminate(&work->timer);
+	lockuninit(&work->dw_lock);
 }
