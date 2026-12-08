@@ -1106,6 +1106,7 @@ hammer2_inode_create_pfs(hammer2_pfs_t *spmp,
 done:
 	hammer2_xop_retire(&xop->head, HAMMER2_XOPMASK_VOP);
 done2:
+	*errorp = error;
 	hammer2_inode_unlock(pip);
 
 	return (nip);
