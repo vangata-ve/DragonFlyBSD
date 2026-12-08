@@ -103,7 +103,7 @@ __get_buf(HTAB *hashp, uint32_t addr,
 {
 	BUFHEAD *bp;
 	uint32_t is_disk_mask;
-	int is_disk, segment_ndx;
+	int is_disk, segment_ndx, dir_ndx;
 	SEGMENT segp;
 
 	is_disk = 0;
@@ -117,9 +117,18 @@ __get_buf(HTAB *hashp, uint32_t addr,
 	} else {
 		/* Grab buffer out of directory */
 		segment_ndx = addr & (hashp->SGSIZE - 1);
+		dir_ndx = addr >> hashp->SSHIFT;
+		if (dir_ndx >= hashp->nsegs) {
+			/*
+			 * A bucket address could theoretically have been
+			 * generated using maliciously crafted header values
+			 * aimed at __call_hash().
+			 */
+			return (NULL);
+		}
 
 		/* valid segment ensured by __call_hash() */
-		segp = hashp->dir[addr >> hashp->SSHIFT];
+		segp = hashp->dir[dir_ndx];
 #ifdef DEBUG
 		assert(segp != NULL);
 #endif
@@ -130,9 +139,21 @@ __get_buf(HTAB *hashp, uint32_t addr,
 
 	if (!bp) {
 		bp = newbuf(hashp, addr, prev_bp);
-		if (!bp ||
-		    __get_page(hashp, bp->page, addr, !prev_bp, is_disk, 0))
+		if (!bp)
 			return (NULL);
+		if (__get_page(hashp, bp->page, addr, !prev_bp, is_disk, 0)) {
+			/*
+			 * Don't leave the unread or damaged page in the pool.
+			 * Otherwise, the next lookup of this overflow page
+			 * would take it from prev_bp, and evicting it would
+			 * read its corrupted entries.
+			 */
+			if (prev_bp)
+				prev_bp->ovfl = NULL;
+			((uint16_t *)bp->page)[0] = 0;
+			__reclaim_buf(hashp, bp);
+			return (NULL);
+		}
 		if (!prev_bp)
 			segp[segment_ndx] =
 			    (BUFHEAD *)((ptrdiff_t)bp | is_disk_mask);
@@ -242,7 +263,7 @@ newbuf(HTAB *hashp, uint32_t addr, BUFHEAD *prev_bp)
 			 */
 			for (xbp = bp; xbp->ovfl;) {
 				next_xbp = xbp->ovfl;
-				xbp->ovfl = 0;
+				xbp->ovfl = NULL;
 				xbp = next_xbp;
 
 				/* Check that ovfl pointer is up date. */
@@ -347,7 +368,7 @@ __buf_free(HTAB *hashp, int do_free, int to_disk)
 void
 __reclaim_buf(HTAB *hashp, BUFHEAD *bp)
 {
-	bp->ovfl = 0;
+	bp->ovfl = NULL;
 	bp->addr = 0;
 	bp->flags = 0;
 	BUF_REMOVE(bp);
