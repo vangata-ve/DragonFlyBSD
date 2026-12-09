@@ -703,7 +703,7 @@ hammer2_ioctl_pfs_create(hammer2_inode_t *ip, void *data)
 	hammer2_trans_done(hmp->spmp, HAMMER2_TRANS_ISFLUSH |
 				      HAMMER2_TRANS_SIDEQ);
 
-	return (error);
+	return (hammer2_error_to_errno(error));
 }
 
 /*
